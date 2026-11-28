@@ -1,0 +1,382 @@
+\documentclass[12pt, letterpaper]{article}
+
+\input{template/preamble.tex}
+
+\input{template/listings_config.tex}
+
+% \input{template/header.tex}
+
+\providecommand{\url}[1]{\texttt{#1}}
+
+\begin{document}
+
+\input{template/title_page.tex}
+
+\section{Objetivo}
+
+Implementar un sistema distribuido compuesto por cinco procesos independientes ($P_1, P_2, P_3, P_4$ y $P_5$), desplegados en contenedores Docker aislados sobre una red virtual compartida, que se comuniquen mediante llamadas a procedimientos remotos (gRPC y Protocol Buffers) y utilicen relojes vectoriales de cinco componentes para registrar, ordenar causalmente y auditar en bitácoras persistentes todos los eventos internos, envíos punto a punto, recepciones y difusiones (\textit{broadcast}).
+
+\section{Introducción y Fundamentos Teóricos}
+
+En los sistemas distribuidos no se puede asumir la existencia de un reloj físico global perfectamente sincronizado entre nodos independientes. Para determinar relaciones de precedencia causal (\textit{happens-before}, denotada como $a \rightarrow b$) frente a eventos concurrentes ($a \parallel b$),en lugar de esto se usa el mecanismo de \textbf{relojes vectoriales}.
+
+Cada proceso $P_i$ ($i \in \{1, 2, 3, 4, 5\}$) mantiene un arreglo de enteros $V_i[1..5]$ inicializado en $[0,0,0,0,0]$, cuya actualización obedece estrictamente a tres reglas:
+
+\begin{enumerate}
+    \item \textbf{Evento interno:} Antes de registrar una operación local, el proceso incrementa su propio componente lógico:
+    \begin{equation}
+        V_i[i] \leftarrow V_i[i] + 1
+    \end{equation}
+    \item \textbf{Envío de mensaje:} Antes de transmitir un mensaje hacia otro nodo, el proceso incrementa su componente local y adjunta una copia del vector resultante en la carga útil del mensaje:
+    \begin{equation}
+        V_i[i] \leftarrow V_i[i] + 1
+    \end{equation}
+    \item \textbf{Recepción de mensaje:} Al recibir un mensaje acompañado del vector $V_{\text{recibido}}$, el nodo receptor fusiona ambos vectores tomando el máximo componente a componente e inmediatamente incrementa su propio índice local:
+    \begin{equation}
+        V_i[k] \leftarrow \max\left(V_i[k], V_{\text{recibido}}[k]\right) \quad \forall k \in \{1, 2, 3, 4, 5\}
+    \end{equation}
+    \begin{equation}
+        V_i[i] \leftarrow V_i[i] + 1
+    \end{equation}
+\end{enumerate}
+
+\section{Arquitectura del Sistema y Diseño de Servicios}
+
+Para evitar la duplicación de código fuente y permitir que cualquiera de los cinco procesos inicie comunicaciones, ejecute tareas internas o difunda notificaciones, se diseñó una \textbf{arquitectura híbrida simétrica}. Cada contenedor ejecuta el mismo binario en Python (\texttt{server.py}), el cual actúa simultáneamente como:
+
+\begin{itemize}
+    \item \textbf{Servidor gRPC inter-nodo:} Escucha en el puerto TCP \texttt{50051} peticiones remotas provenientes de otros procesos (\texttt{ReceiveMessage}).
+    \item \textbf{Servidor de control local:} Recibe comandos administrativos inyectados desde el anfitrión mediante \texttt{docker exec} a través de un cliente de línea de comandos (\texttt{client.py}), invocando localmente \texttt{ExecuteLocalTask}, \texttt{SendMessage} o \texttt{BroadcastMessage}.
+\end{itemize}
+
+\subsection{Contrato de Interfaz (\texttt{proto/cluster.proto})}
+
+El contrato tipado se definió empleando \textit{Protocol Buffers v3}:
+
+\begin{lstlisting}[caption={Definición de servicios y mensajes en cluster.proto}]
+syntax = "proto3";
+
+package cluster;
+
+service NodeService {
+  rpc ReceiveMessage (MessageRequest) returns (AckResponse);
+  rpc ExecuteLocalTask (TaskRequest) returns (AckResponse);
+  rpc SendMessage (SendRequest) returns (AckResponse);
+  rpc BroadcastMessage (BroadcastRequest) returns (AckResponse);
+}
+
+message MessageRequest {
+  string sender = 1;
+  string receiver = 2;
+  string content = 3;
+  repeated int32 vector = 4;
+}
+
+message TaskRequest {
+  string task_name = 1;
+}
+
+message SendRequest {
+  string target = 1;
+  string content = 2;
+}
+
+message BroadcastRequest {
+  string content = 1;
+}
+
+message AckResponse {
+  bool success = 1;
+  string info = 2;
+  repeated int32 vector = 3;
+}
+\end{lstlisting}
+
+\subsection{Control de Concurrencia y Bitácoras (\texttt{src/server.py})}
+
+Dado que \texttt{grpc.server} atiende peticiones entrantes mediante un grupo de hilos trabajadores (\texttt{ThreadPoolExecutor}), la lectura, comparación y actualización del arreglo \texttt{self.clock} constituye una sección crítica. Para prevenir condiciones de carrera (\textit{race conditions}) ante llegadas simultáneas, todas las mutaciones del reloj y escrituras a disco se protegen mediante un cerrojo de exclusión mutua (\texttt{threading.Lock()}).
+
+Cada nodo registra sus eventos en tiempo real en \texttt{/app/logs/p<n>.log} (montado como volumen compartido en \texttt{./logs/}) utilizando las etiquetas estandarizadas \texttt{[INTERNAL]}, \texttt{[SEND]}, \texttt{[RECEIVE]}, \texttt{[BROADCAST]}, \texttt{[ACK]} y \texttt{[ERROR]}.
+
+\begin{lstlisting}[style=pythonstyle, caption={Implementación del servicer gRPC y actualización vectorial en src/server.py}]
+class NodeServicer(cluster_pb2_grpc.NodeServiceServicer):
+    def __init__(self, node_name: str):
+        self.node_name = node_name
+        self.idx = NODES.index(node_name)
+        self.clock = [0, 0, 0, 0, 0]
+        self.lock = threading.Lock()
+        os.makedirs("/app/logs", exist_ok=True)
+        self.log_path = f"/app/logs/{node_name.lower()}.log"
+
+    def ExecuteLocalTask(self, request, context):
+        with self.lock:
+            self.clock[self.idx] += 1
+            current = list(self.clock)
+            self._log(f'[INTERNAL] {self.node_name} tarea="{request.task_name}" vector={self._fmt_vec(current)}')
+        return cluster_pb2.AckResponse(success=True, info="Tarea ejecutada", vector=current)
+
+    def ReceiveMessage(self, request, context):
+        received_vec = list(request.vector)
+        with self.lock:
+            for i in range(len(self.clock)):
+                self.clock[i] = max(self.clock[i], received_vec[i])
+            self.clock[self.idx] += 1
+            updated_vec = list(self.clock)
+            self._log(
+                f'[RECEIVE] {self.node_name} <- {request.sender} msg="{request.content}" '
+                f'recibido={self._fmt_vec(received_vec)} actualizado={self._fmt_vec(updated_vec)}'
+            )
+        return cluster_pb2.AckResponse(success=True, info="ACK", vector=updated_vec)
+\end{lstlisting}
+
+\subsection{Cliente de Disparadores (\texttt{src/client.py})}
+
+El cliente CLI permite inyectar eventos dentro de un contenedor específico mediante \texttt{docker exec}, conectándose por \texttt{localhost:50051} al servidor residente en ese mismo contenedor:
+
+\begin{lstlisting}[style=pythonstyle, caption={Cliente de inyección de eventos en src/client.py}]
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(1)
+    action = sys.argv[1].lower()
+    with grpc.insecure_channel("localhost:50051") as channel:
+        stub = cluster_pb2_grpc.NodeServiceStub(channel)
+        if action == "local":
+            resp = stub.ExecuteLocalTask(cluster_pb2.TaskRequest(task_name=sys.argv[2]))
+        elif action == "send":
+            resp = stub.SendMessage(cluster_pb2.SendRequest(target=sys.argv[2].upper(), content=sys.argv[3]))
+        elif action == "broadcast":
+            resp = stub.BroadcastMessage(cluster_pb2.BroadcastRequest(content=sys.argv[2]))
+        print(f"Respuesta: {resp.info} | Reloj actual: {list(resp.vector)}")
+\end{lstlisting}
+
+\section{Escenario Propuesto}
+
+Para demostrar la interacción completa de los cinco procesos, el equipo diseñó el siguiente escenario, dividido en cuatro fases:
+
+\begin{enumerate}
+    \item \textbf{Recepción y fragmentación ($P_2 \rightarrow P_1 \rightarrow P_5$):} El coordinador $P_2$ valida un lote de datos (\texttt{local}), lo envía a $P_1$ para fragmentarlo, $P_1$ calcula sumas de verificación (\texttt{local}) y remite los fragmentos al nodo de respaldo $P_5$.
+    \item \textbf{Monitoreo concurrente de almacenamiento ($P_4 \rightarrow P_3 \rightarrow P_5$):} De forma independiente y concurrente con la Fase 1, $P_4$ mide el espacio en disco (\texttt{local}), envía las métricas a $P_3$ y este autoriza la cuota hacia $P_5$.
+    \item \textbf{Consolidación y difusión global ($P_5 \rightarrow \text{TODOS}$):} Una vez recibidos tanto los fragmentos como la autorización de cuota, $P_5$ consolida la réplica (\texttt{local}) y ejecuta un \texttt{broadcast} sincronizando a $P_1, P_2, P_3$ y $P_4$.
+    \item \textbf{Auditoría y cierre ($P_3 \rightarrow P_2$):} El nodo $P_3$ registra la auditoría final (\texttt{local}) y envía la confirmación de cierre al coordinador $P_2$.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\textwidth}
+\begin{tikzpicture}[
+    node distance=1.5cm,
+    proc/.style={rectangle, draw=black, fill=blue!12, thick, minimum width=1.6cm, minimum height=0.8cm, font=\bfseries},
+    ev/.style={circle, fill=black, inner sep=1.8pt},
+    vec/.style={font=\scriptsize\ttfamily, fill=white, inner sep=1.5pt},
+    msg/.style={->, >=stealth, thick, draw=blue!75!black},
+    bcast/.style={->, >=stealth, thick, dashed, draw=red!75!black}
+]
+    % Cabeceras de procesos
+    \node[proc] (p1) at (0, 0) {P1};
+    \node[proc] (p2) at (3.4, 0) {P2};
+    \node[proc] (p3) at (6.8, 0) {P3};
+    \node[proc] (p4) at (10.2, 0) {P4};
+    \node[proc] (p5) at (13.6, 0) {P5};
+
+    % Lineas de vida verticales
+    \draw[thick, gray!70] (p1.south) -- (0, -14.8);
+    \draw[thick, gray!70] (p2.south) -- (3.4, -14.8);
+    \draw[thick, gray!70] (p3.south) -- (6.8, -14.8);
+    \draw[thick, gray!70] (p4.south) -- (10.2, -14.8);
+    \draw[thick, gray!70] (p5.south) -- (13.6, -14.8);
+
+    % Fase 1: P2 -> P1 -> P5
+    \node[ev] (e2_1) at (3.4, -1.0) {};
+    \node[vec, right=3pt of e2_1] {[0,1,0,0,0] local};
+
+    \node[ev] (e2_2) at (3.4, -2.1) {};
+    \node[vec, right=3pt of e2_2] {[0,2,0,0,0]};
+
+    \node[ev] (e1_1) at (0, -2.7) {};
+    \node[vec, left=3pt of e1_1] {[1,2,0,0,0]};
+    \draw[msg] (e2_2) -- node[above, sloped, font=\scriptsize] {fragmentar} (e1_1);
+
+    \node[ev] (e1_2) at (0, -3.8) {};
+    \node[vec, left=3pt of e1_2] {[2,2,0,0,0] local};
+
+    \node[ev] (e1_3) at (0, -4.9) {};
+    \node[vec, left=3pt of e1_3] {[3,2,0,0,0]};
+
+    \node[ev] (e5_1) at (13.6, -5.6) {};
+    \node[vec, right=3pt of e5_1] {[3,2,0,0,1]};
+    \draw[msg] (e1_3) -- node[above, sloped, font=\scriptsize, pos=0.22] {fragmentos\_verificados} (e5_1);
+
+    % Fase 2: P4 -> P3 -> P5 (Concurrente)
+    \node[ev] (e4_1) at (10.2, -2.0) {};
+    \node[vec, right=3pt of e4_1] {[0,0,0,1,0] local};
+
+    \node[ev] (e4_2) at (10.2, -3.2) {};
+    \node[vec, right=3pt of e4_2] {[0,0,0,2,0]};
+
+    \node[ev] (e3_1) at (6.8, -4.0) {};
+    \node[vec, left=3pt of e3_1] {[0,0,1,2,0]};
+    \draw[msg] (e4_2) -- node[above, sloped, font=\scriptsize] {metricas} (e3_1);
+
+    \node[ev] (e3_2) at (6.8, -5.4) {};
+    \node[vec, left=3pt of e3_2] {[0,0,2,2,0]};
+
+    \node[ev] (e5_2) at (13.6, -6.8) {};
+    \node[vec, right=3pt of e5_2] {[3,2,2,2,2]};
+    \draw[msg] (e3_2) -- node[above, sloped, font=\scriptsize] {cuota\_autorizada} (e5_2);
+
+    % Fase 3: Consolidacion y Broadcast desde P5
+    \node[ev] (e5_3) at (13.6, -7.9) {};
+    \node[vec, right=3pt of e5_3] {[3,2,2,2,3] local};
+
+    \node[ev] (e5_b1) at (13.6, -8.8) {};
+    \node[vec, right=3pt of e5_b1] {[3,2,2,2,4]};
+    \node[ev] (e1_4) at (0, -9.5) {};
+    \node[vec, left=3pt of e1_4] {[4,2,2,2,4]};
+    \draw[bcast] (e5_b1) -- node[above, font=\scriptsize, pos=0.15] {broadcast} (e1_4);
+
+    \node[ev] (e5_b2) at (13.6, -9.8) {};
+    \node[vec, right=3pt of e5_b2] {[3,2,2,2,5]};
+    \node[ev] (e2_3) at (3.4, -10.5) {};
+    \node[vec, left=3pt of e2_3] {[3,3,2,2,5]};
+    \draw[bcast] (e5_b2) -- (e2_3);
+
+    \node[ev] (e5_b3) at (13.6, -10.8) {};
+    \node[vec, right=3pt of e5_b3] {[3,2,2,2,6]};
+    \node[ev] (e3_3) at (6.8, -11.5) {};
+    \node[vec, left=3pt of e3_3] {[3,2,3,2,6]};
+    \draw[bcast] (e5_b3) -- (e3_3);
+
+    \node[ev] (e5_b4) at (13.6, -11.8) {};
+    \node[vec, right=3pt of e5_b4] {[3,2,2,2,7]};
+    \node[ev] (e4_3) at (10.2, -12.5) {};
+    \node[vec, right=3pt of e4_3] {[3,2,2,3,7]};
+    \draw[bcast] (e5_b4) -- (e4_3);
+
+    % Fase 4: Cierre P3 -> P2
+    \node[ev] (e3_4) at (6.8, -12.9) {};
+    \node[vec, right=3pt of e3_4] {[3,2,4,2,6] local};
+
+    \node[ev] (e3_5) at (6.8, -13.8) {};
+    \node[vec, right=3pt of e3_5] {[3,2,5,2,6]};
+
+    \node[ev] (e2_4) at (3.4, -14.4) {};
+    \node[vec, left=3pt of e2_4] {[3,4,5,2,6]};
+    \draw[msg] (e3_5) -- node[above, sloped, font=\scriptsize] {completado} (e2_4);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Diagrama espacio-tiempo del escenario propuesto mostrando la evolución de los relojes vectoriales en los cinco procesos. Las líneas sólidas azules representan mensajes punto a punto y las punteadas rojas la difusión (\textit{broadcast}) emitida por $P_5$.}
+\label{fig:diagrama_espacio_tiempo}
+\end{figure}
+
+\section{Despliegue en Docker e Instrucciones de Ejecución}
+
+La contenerización se definió mediante \texttt{Dockerfile} (basado en \texttt{python:3.12-slim}, instalando \texttt{grpcio} y \texttt{grpcio-tools} y compilando \texttt{cluster.proto} en tiempo de construcción) y \texttt{compose.yaml}, el cual levanta los cinco servicios (\texttt{p1} a \texttt{p5}) conectados a una red tipo \texttt{bridge} llamada \texttt{dist\_net} con resolución DNS interna automática.
+
+\begin{lstlisting}[caption={Archivo compose.yaml para la orquestación de los 5 procesos}]
+services:
+  p1:
+    build: .
+    container_name: p1
+    environment:
+      - NODE_NAME=P1
+    volumes:
+      - ./logs:/app/logs
+    networks:
+      - dist_net
+  # ... (Configuración análoga para p2, p3, p4 y p5 con su respectivo NODE_NAME)
+networks:
+  dist_net:
+    driver: bridge
+\end{lstlisting}
+
+\subsection{Comandos de Construcción, Prueba y Detención}
+
+\begin{enumerate}
+    \item \textbf{Construir e iniciar el clúster en segundo plano:}
+\begin{lstlisting}[style=bashstyle, numbers=none]
+mkdir -p logs && rm -f logs/*.log
+docker compose up --build -d
+docker compose ps
+\end{lstlisting}
+    \item \textbf{Ejecutar la secuencia de pruebas mediante \texttt{docker exec}:}
+\begin{lstlisting}[style=bashstyle, numbers=none]
+# Fase 1: Recepcion y fragmentacion
+docker exec p2 python src/client.py local "verificar_lote_datos"
+docker exec p2 python src/client.py send P1 "fragmentar_bloque"
+docker exec p1 python src/client.py local "calcular_checksums"
+docker exec p1 python src/client.py send P5 "fragmentos_verificados"
+
+# Fase 2: Monitoreo concurrente de almacenamiento
+docker exec p4 python src/client.py local "medir_espacio_disco"
+docker exec p4 python src/client.py send P3 "metricas_almacenamiento"
+docker exec p3 python src/client.py send P5 "cuota_autorizada"
+
+# Fase 3: Consolidacion y Broadcast desde P5
+docker exec p5 python src/client.py local "consolidar_replica"
+docker exec p5 python src/client.py broadcast "replica_sincronizada"
+
+# Fase 4: Auditoria final y cierre
+docker exec p3 python src/client.py local "registrar_auditoria_final"
+docker exec p3 python src/client.py send P2 "respaldo_completado"
+\end{lstlisting}
+    \item \textbf{Inspeccionar bitácoras y detener el sistema:}
+\begin{lstlisting}[style=bashstyle, numbers=none]
+cat logs/p1.log logs/p2.log logs/p3.log logs/p4.log logs/p5.log
+docker compose down
+\end{lstlisting}
+\end{enumerate}
+
+\section{Resultados Obtenidos y Análisis de Relojes Vectoriales}
+
+Tras ejecutar la secuencia completa mediante \texttt{docker exec}, cada nodo generó su bitácora individual corroborando la preservación del orden causal. A continuación se presentan los registros obtenidos y el análisis matemático de las transiciones clave.
+
+\subsection{Bitácoras Generadas por Proceso}
+
+\lstinputlisting[style=logstyle, caption={Registros de \texttt{logs/p1.log}}]{../logs/p1.log}
+\lstinputlisting[style=logstyle, caption={Registros de \texttt{logs/p2.log}}]{../logs/p2.log}
+\lstinputlisting[style=logstyle, caption={Registros de \texttt{logs/p3.log}}]{../logs/p3.log}
+\lstinputlisting[style=logstyle, caption={Registros de \texttt{logs/p4.log}}]{../logs/p4.log}
+\lstinputlisting[style=logstyle, caption={Registros de \texttt{logs/p5.log}}]{../logs/p5.log}
+
+\subsection{Explicación Detallada de las Actualizaciones Vectoriales}
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{2}
+\begin{adjustbox}{width=\textwidth}
+\begin{tabular}{|m{1cm}|m{4cm}|m{2.4cm}|m{2cm}|m{2cm}|m{7cm}|}
+\hline
+\rowcolor{MidnightBlue!80}
+\textcolor{white}{\textbf{Paso}} & \textcolor{white}{\textbf{Nodo / Tipo}} & \textcolor{white}{\textbf{Vector Previo}} & \textcolor{white}{\textbf{Recibido}} & \textcolor{white}{\textbf{Actualizado}} & \textcolor{white}{\textbf{Justificación Causal}} \\
+\hline
+1 & $P_2$ (\texttt{INTERNAL}) & $[0,0,0,0,0]$ & --- & $[0,1,0,0,0]$ & Evento local en $P_2$: incrementa índice 2 ($0+1$). \\
+\hline
+2 & $P_2 \rightarrow P_1$ (\texttt{SEND}) & $[0,1,0,0,0]$ & --- & $[0,2,0,0,0]$ & Antes de enviar, $P_2$ incrementa índice 2 ($1+1$). \\
+\hline
+2b & $P_1 \leftarrow P_2$ (\texttt{RECEIVE}) & $[0,0,0,0,0]$ & $[0,2,0,0,0]$ & $[1,2,0,0,0]$ & $\max([0,0,0,0,0],[0,2,0,0,0])=[0,2,0,0,0]$; luego $P_1$ incrementa índice 1 ($0+1$). \\
+\hline
+5--6 & $P_4 \rightarrow P_3$ (\texttt{SEND}) & $[0,0,0,1,0]$ & --- & $[0,0,0,2,0]$ & Cadena concurrente independiente: $V_{P_1}=[3,2,0,0,0]$ y $V_{P_4}=[0,0,0,2,0]$ no son comparables ($P_1 \parallel P_4$). \\
+\hline
+7 & $P_5 \leftarrow P_3$ (\texttt{RECEIVE}) & $[3,2,0,0,1]$ & $[0,0,2,2,0]$ & $[3,2,2,2,2]$ & Punto de convergencia causal: $\max([3,2,0,0,1],[0,0,2,2,0])=[3,2,2,2,1]$, más incremento local en índice 5 ($1+1=2$). \\
+\hline
+9 & $P_5 \rightarrow \text{TODOS}$ (\texttt{BCAST}) & $[3,2,2,2,3]$ & --- & $[3,2,2,2,7]$ & Cada envío individual en el \textit{broadcast} incrementa $V_5[5]$ secuencialmente ($4, 5, 6, 7$), propagando el conocimiento global a los 4 nodos. \\
+\hline
+10 & $P_2 \leftarrow P_3$ (\texttt{RECEIVE}) & $[3,3,2,2,5]$ & $[3,2,5,2,6]$ & $[3,4,5,2,6]$ & $\max([3,3,2,2,5],[3,2,5,2,6])=[3,3,5,2,6]$, más incremento en índice 2 ($3+1=4$). \\
+\hline
+\end{tabular}
+\end{adjustbox}
+\caption{Resumen de transiciones de los relojes vectoriales durante la ejecución del escenario.}
+\label{tab:transiciones_relojes}
+\end{table}
+
+\section{Conclusiones}
+
+La implementación desarrollada demuestra la viabilidad de construir sistemas distribuidos desacoplados mediante la combinación de contenedores Docker, gRPC y relojes vectoriales. El uso de Protocol Buffers garantizó un contrato estricto entre los cinco procesos, mientras que el despliegue en Docker Compose simplificó el aislamiento de red y la captura centralizada de bitácoras mediante volúmenes compartidos. Asimismo, la incorporación de mecanismos de exclusión mutua (\texttt{threading.Lock}) en el servidor gRPC aseguró la consistencia de los relojes vectoriales ante peticiones concurrentes, permitiendo verificar empíricamente tanto relaciones de precedencia causal directa como eventos concurrentes e independientes entre nodos.
+
+% \section{Declaración de Uso de Inteligencia Artificial}
+
+% En cumplimiento con las disposiciones de la asignatura, se declara que se utilizó un modelo de lenguaje de gran escala (Gemini, Google) como herramienta de apoyo para estructurar el esqueleto inicial del servidor y cliente gRPC en Python, generar las plantillas de configuración de contenedores (\texttt{Dockerfile} y \texttt{compose.yaml}) y asistir en el formato de la documentación técnica en \LaTeX. Todo el código fuente, la lógica de actualización de los relojes vectoriales, el diseño del escenario distribuido y las pruebas de ejecución fueron revisados, validados y comprendidos íntegramente por los integrantes del equipo.
+
+\input{template/biblio.tex}
+
+\end{document}
